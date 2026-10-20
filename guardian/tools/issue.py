@@ -133,15 +133,53 @@ def find_row(code: str, path: Path | None = None) -> dict | None:
 # ============================================================
 # CLI
 # ============================================================
-def _load_cfg():
-    """加载使用方的配置（约定文件名 guardian_config.py）。"""
-    for name in ("guardian_config", "guardian_conf"):
+def _load_cfg(explicit: str = ""):
+    """加载使用方的配置。
+
+    查找顺序（★ 2026-10-20 修正：接入说明让 AI 写 `<项目>_config.py`，
+    但 CLI 只找 `guardian_config.py` → 报"找不到配置文件"。现在两者都支持）：
+
+      ① 显式指定（--config）
+      ② guardian_config
+      ③ guardic_conf / guard_conf
+      ④ 自动扫描当前目录下的 `*_config.py`（取第一个含 CFG 的）
+
+    这样 AI 按接入说明写的 `<项目>_config.py` 能直接被找到。
+    """
+    import glob
+    import importlib
+    import os
+
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    candidates += ["guardian_config", "guardian_conf", "guard_conf"]
+
+    # ④ 自动扫描 *_config.py
+    try:
+        for f in sorted(glob.glob("*_config.py")):
+            mod = f[:-3]
+            if mod in candidates:
+                continue
+            candidates.append(mod)
+    except Exception:
+        pass
+
+    tried = []
+    for name in candidates:
         try:
-            mod = __import__(name, fromlist=["CFG"])
-            return mod.CFG
-        except Exception:
+            mod = importlib.import_module(name)
+            cfg = getattr(mod, "CFG", None)
+            if cfg is not None:
+                return cfg
+        except Exception as e:
+            tried.append(f"{name}({type(e).__name__})")
             continue
-    print("❌ 找不到 guardian_config.py（使用方配置文件）", file=sys.stderr)
+
+    print("❌ 找不到配置文件", file=sys.stderr)
+    print(f"   已尝试: {', '.join(tried) or ', '.join(candidates)}", file=sys.stderr)
+    print("   请确认当前目录下有 <项目>_config.py 且里面有 CFG 变量，", file=sys.stderr)
+    print("   或用 --config <模块名> 显式指定", file=sys.stderr)
     sys.exit(2)
 
 
@@ -183,7 +221,7 @@ def cmd_export_key(args):
 
 def cmd_gen(args):
     from guardian.core import code as codemod, crypto
-    cfg = _load_cfg()
+    cfg = _load_cfg(getattr(args, "config", "") or "")
 
     # ★ 未指定 --secret 时用配置里的 secret_file
     sec_path = args.secret or cfg.secret_file
@@ -274,7 +312,7 @@ def cmd_gen(args):
 
 def cmd_verify(args):
     from guardian.core import code as codemod, crypto
-    cfg = _load_cfg()
+    cfg = _load_cfg(getattr(args, "config", "") or "")
     sec = crypto.load_secret(args.secret) if args.secret else None
 
     keyfile = ROOT / "_key.py"
@@ -352,11 +390,13 @@ def main(argv=None):
     p.add_argument("--max-devices", type=int, default=None, help="限 N 台")
     # ★ 默认从配置文件读 secret_file，避免"配了 A 名却要传 B 名"
     p.add_argument("--secret", default=None)
+    p.add_argument("--config", default="", help="配置模块名（默认自动查找 *_config.py）")
     p.set_defaults(fn=cmd_gen)
 
     p = sub.add_parser("verify", help="核验授权码")
     p.add_argument("code")
     p.add_argument("--secret", default="")
+    p.add_argument("--config", default="", help="配置模块名")
     p.set_defaults(fn=cmd_verify)
 
     p = sub.add_parser("ledger", help="查台账")

@@ -297,13 +297,49 @@ class Guard:
     # ============================================================
     # 设备信息展示（授权弹窗用）
     # ============================================================
-    def device_info(self) -> dict:
-        """返回本机设备码 / 绑定串（缓存优先，不阻塞）。"""
-        comps = device.cached_components(self.cfg.device_policy.components)
+    def device_info(self, wait: float = 0.0) -> dict:
+        """返回本机设备码 / 绑定串。
+
+        ★ 默认非阻塞（`wait=0`）：只读缓存，未预热完成时返回 ready=False。
+          适用于"后台刷新界面"场景 —— 绝不能阻塞 GUI 线程。
+
+        ★ 但**授权弹窗必须传 wait**：客户点开"显示设备码"时，
+          如果指纹还没预热完，返回空会让客户以为功能坏了。
+          （实测：构造 Guard 后立刻取是空的，约需 1.8 秒才就绪）
+
+        参数：
+            wait: 最多等待几秒。推荐授权弹窗用 `wait=5`。
+                  0 = 不等待（默认，纯读缓存）
+
+        返回：
+            {"ready": bool, "display": "XXXX-XXXX-XXXX-XXXX",
+             "token": "8位hex"}
+            ready=False 时 display/token 为空字符串。
+
+        用法：
+            # GUI 状态栏（非阻塞）
+            di = guard.device_info()
+            # 授权弹窗（允许等）
+            di = guard.device_info(wait=5)
+        """
+        names = self.cfg.device_policy.components
+        comps = device.cached_components(names)
+
+        if not comps and wait > 0:
+            # 现场等待预热完成（最多 wait 秒，每 100ms 查一次）
+            deadline = time.time() + float(wait)
+            while time.time() < deadline:
+                comps = device.cached_components(names)
+                if comps:
+                    break
+                device.warm_up_async()      # 确保有线程在跑
+                time.sleep(0.1)
+
         if not comps:
             return {"ready": False, "display": "", "token": ""}
-        h = __import__("hashlib").sha256(
-            "|".join(comps).encode()).hexdigest()[:16].upper()
+
+        import hashlib
+        h = hashlib.sha256("|".join(comps).encode()).hexdigest()[:16].upper()
         disp = "-".join(h[i:i + 4] for i in range(0, 16, 4))
         bs = bytearray()
         for c in comps:

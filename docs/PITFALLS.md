@@ -126,3 +126,19 @@
   → 现象：连跑两次，第一次 FAIL 第二次 PASS。
   → 根因：`.devcache.json` 留在项目根，上一次测试的缓存被下一次读到。
   → 修：测试开头 `device.set_cache_file(临时目录)` + `device.reset_cache()`
+
+- **[2026-10-20] ★★`device_info()` 在指纹预热完成前返回空 —— 接入陷阱**
+  → 现象：AI 照接入说明写 `di = guard.device_info()`，打印出来是
+    `{'ready': False, 'display': '', 'token': ''}` → 客户看到"设备码是空白"
+  → 根因：`Guard.__init__` 用 `warm_up_async()` 后台采集（约 1.8 秒），
+    构造后立刻取缓存必然是空的。
+  → 修：`device_info(wait=5)` 支持等待就绪；**授权弹窗必须传 wait**。
+  → **通用判据：任何"后台预热 + 前台读取"的 API，必须提供"等待就绪"参数，
+    不能让调用方拿到空值还以为功能坏了。**
+
+- **[2026-10-20] ★CLI 配置文件查找范围要和文档一致**
+  → 现象：接入说明让 AI 写 `<项目>_config.py`（如 `demot_config.py`），
+    但 CLI 只找 `guardian_config.py` → 报"找不到配置文件"，AI 会卡在这
+  → 修：`_load_cfg()` 支持 ①`--config` 显式指定 ②`guardian_config`
+    ③ 自动扫描 `*_config.py`（取第一个含 CFG 的）
+  → **通用判据：文档写的约定，代码必须真的支持；否则等于文档骗人。**
