@@ -87,6 +87,13 @@ print("G2 密钥管理")
 print("=" * 74)
 tdir = Path(tempfile.mkdtemp(prefix="grd_"))
 sec_path = tdir / ".test_secret"
+
+# ★ 测试隔离：把设备指纹缓存指向临时目录，
+#   否则上一次测试留下的 .devcache.json 会污染本次结果
+#   （实测：连续跑两次第一次 FAIL 第二次 PASS，就是这个问题）
+device.set_cache_file(tdir / ".devcache.json")
+device.reset_cache()
+
 sec = crypto.generate_secret(sec_path)
 check("G2a 密钥生成 32 字节", len(sec) == 32, f"{len(sec)} 字节")
 import os as _os
@@ -144,8 +151,45 @@ print()
 print("=" * 74)
 print("G5 篡改/乱码/空码一律拒绝")
 print("=" * 74)
+
+
+def _tamper_middle(code: str) -> str:
+    """改掉码中间的一个字符，**保证确实改变了语义**。
+
+    ★ 为什么不能只改末尾（2026-10-20 实测踩坑）：
+      Crockford Base32 末尾会有**填充位**（数据 5 位对齐补零）。
+      如果最后一个字符只含填充位，改它解码出来的字节完全不变
+      → 码仍然有效 → 测试假失败（时好时坏，失败率约 20%）。
+      这是编码的固有特性，不是签名漏洞。
+
+    做法：逐个位置尝试替换，直到「改后的字节串 != 原始字节串」。
+    找不到（理论上不可能）就退化为改中间字符。
+    """
+    import guardian.core.code as _C
+    norm = _C.normalize(code)
+    prefix = "TSTAPP"
+    body = norm[len(prefix):] if norm.startswith(prefix) else norm
+    orig_bytes = _C._b32dec(body)
+
+    for pos in range(len(body) // 2, len(body)):      # 从中间往后找
+        for ch in "0123456789ABCDEFGHJKMNPQRSTVWXYZ":
+            if ch == body[pos]:
+                continue
+            cand = body[:pos] + ch + body[pos + 1:]
+            if _C._b32dec(cand) != orig_bytes:        # 确实改变了
+                out = prefix + cand
+                return _C._group(out[len(prefix):], prefix)
+    # 兜底：改中间
+    mid = len(body) // 2
+    ch = "A" if body[mid] != "A" else "B"
+    return _C._group(prefix + body[:mid] + ch + body[mid + 1:], prefix)
+
+
 bad_cases = [
-    ("改一个字符", c1.code[:-1] + ("A" if c1.code[-1] != "A" else "B")),
+    # ★ 改一个字符必须改**中间的载荷位**，不能改末尾：
+    #   Base32 末尾可能有填充位（5 位对齐补零），改它解码结果不变 → 码仍有效。
+    #   这是编码的固有特性，不是签名漏洞。
+    ("改一个字符", _tamper_middle(c1.code)),
     ("乱码", "TSTAPP-ZZZZ-ZZZZ-ZZZZ"),
     ("空", ""),
     ("省略前缀", c1.code.replace("TSTAPP-", "")),
@@ -172,7 +216,6 @@ print("G4 ★无密钥时任何码都无效（源码公开也造不出码）")
 print("=" * 74)
 keyfile = ROOT / "_key.py"
 bak = keyfile.read_text(encoding="utf-8")
-keyfile.unlink()
 
 # ★ 必须用**子进程**验证：同一进程里 _key 模块已 import 进 sys.modules，
 #   删文件也不会失效。这是测试方法的坑，不是产品缺陷。
@@ -190,15 +233,20 @@ try:
 except RuntimeError:
     print("MAKE REFUSED")
 """
-_r = _sp.run([sys.executable, "-c", _probe], capture_output=True, text=True,
-             cwd=str(ROOT), timeout=60)
-_out = (_r.stdout or "") + (_r.stderr or "")
-check("G4a 无密钥 → 真码也校验失败（子进程验证）",
-      "VERIFY NONE" in _out, _out.strip()[:60])
-check("G4b 无密钥 → 无法生成码",
-      "MAKE REFUSED" in _out, _out.strip()[:60])
+# ★ try/finally：任何断言失败都要把 _key.py 恢复，
+#   否则后续测试全崩、工作区留残骸（这是测试健壮性，不是产品问题）
+try:
+    keyfile.unlink()
+    _r = _sp.run([sys.executable, "-c", _probe], capture_output=True,
+                 text=True, cwd=str(ROOT), timeout=60)
+    _out = (_r.stdout or "") + (_r.stderr or "")
+    check("G4a 无密钥 → 真码也校验失败（子进程验证）",
+          "VERIFY NONE" in _out, _out.strip()[:60])
+    check("G4b 无密钥 → 无法生成码",
+          "MAKE REFUSED" in _out, _out.strip()[:60])
+finally:
+    keyfile.write_text(bak, encoding="utf-8")
 
-keyfile.write_text(bak, encoding="utf-8")
 crypto.reset_cache()
 import importlib as _il
 _il.reload(crypto)
