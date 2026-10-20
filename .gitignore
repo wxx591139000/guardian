@@ -1,0 +1,27 @@
+# ★★ 密钥红线：绝不入库
+*.secret
+.myapp_secret
+.demo_secret
+_key.py
+.admin_token
+.env
+
+# 运行时数据
+data/
+*.jsonl
+*.db
+*.bak
+*.bak-*
+.devcache.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+build/
+dist/
+*.egg-info/
+
+# 测试临时
+.pytest_cache/

@@ -1,0 +1,16 @@
+[Unit]
+Description=MyApp License Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/myapp
+Environment=GUARDIAN_DB=/opt/myapp/data/license.db
+ExecStart=/usr/bin/python3 -m guardian.server.license_server --port 3010
+Restart=always
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

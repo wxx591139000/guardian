@@ -1,0 +1,19 @@
+[Unit]
+Description=MyApp License Admin Console
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/myapp
+Environment=GUARDIAN_LEDGER=/opt/myapp/data/licenses.jsonl
+Environment=GUARDIAN_DB=/opt/myapp/data/license.db
+ExecStart=/usr/bin/python3 -m guardian.server.admin_server \
+    --port 3011 --config myapp_config \
+    --ledger /opt/myapp/data/licenses.jsonl --db /opt/myapp/data/license.db
+Restart=always
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
