@@ -28,6 +28,7 @@
   - `python -m guardian.tools.issue new --dir <目录> --name <名> --prefix <前缀>`
     （或 `python -m guardian.tools.scaffold ...`）：生成配置 + 独立密钥 + guardian 库拷贝 + 示例 + .gitignore
 - **文档**
+  - 新增 `HANDOFF-FOR-FRIEND-AI.md`（交给朋友 AI 的自包含交接文档：6 个必问问题、路线 A/B、配置契约、作废边界、红线、验收清单）
   - 新增 `docs/DEPLOY.md`（朋友/自有服务器部署 SOP：systemd、Nginx/CF、验证、备份、安全清单）
   - `templates/myapp-license.service` / `myapp-admin.service` 补充 `--ledger` / `--bind` / `--token-file`
   - 同步 README / INTEGRATION-FOR-AI / ARCHITECTURE / SPEC / PITFALLS / TEST_PLAN / PROGRESS / STATUS

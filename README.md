@@ -14,6 +14,7 @@
 
 | 你是 | 读这个 |
 |---|---|
+| **要把整套体系交给朋友 / 交给朋友的 AI 接手** | [`HANDOFF-FOR-FRIEND-AI.md`](HANDOFF-FOR-FRIEND-AI.md) ← 自包含交接文档（含要问清的 6 个问题、路线 A/B、验收清单） |
 | **AI 助手帮别的项目接入** | [`INTEGRATION-FOR-AI.md`](INTEGRATION-FOR-AI.md) ← 步骤化 + 自检清单 + 易错点 |
 | 人类，想快速上手 | 本文（下面的「快速开始」） |
 | 要把服务端部署到朋友/自己的服务器 | [`docs/DEPLOY.md`](docs/DEPLOY.md) |
