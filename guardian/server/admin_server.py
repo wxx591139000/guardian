@@ -145,9 +145,34 @@ def _merged() -> list:
                     b[k] = e[k]
         st = stat.get(code)
         b["_voided"] = (st == "voided")
+        b["_superseded"] = (st == "superseded")
         b["_status"] = st or "active"
         out.append(b)
     out.sort(key=lambda r: r.get("issued", ""), reverse=True)
+    return out
+
+
+def _blocks_of(code: str) -> list:
+    """查某码的客户端拦截回执（作废是否真的拦到了）。"""
+    try:
+        from guardian.server import license_server as LS
+        return LS.blocks_of_code(code, LIC_DB)
+    except Exception:
+        return []
+
+
+def _md_options(current):
+    """台数下拉选项。current=None 表示"不限台数"。"""
+    vals = [(1, "1 台（默认·限单机）"), (2, "2 台"), (3, "3 台"),
+            (5, "5 台"), (10, "10 台"), (None, "不限台数")]
+    has = [v for v, _ in vals]
+    if current not in has:
+        vals.append((current, f"{current} 台"))
+    vals.sort(key=lambda kv: (kv[0] is None, kv[0] or 0))
+    out = ""
+    for v, label in vals:
+        sel = " selected" if (current == v) else ""
+        out += f'<option value="{"" if v is None else v}"{sel}>{label}</option>'
     return out
 
 
@@ -188,6 +213,64 @@ def _token() -> str:
         return TOKEN_FILE.read_text(encoding="utf-8").strip()
     except Exception:
         return ""
+
+
+def _build_code(cfg, product, tier, md_raw, dev_raw):
+    """生成一枚授权码（发码 / 换发共用）。返回 (ic, product, tier, md, dev)。"""
+    from guardian.core import code as codemod, crypto
+
+    prod = int(product or 0)
+    p = cfg.product_of(prod)
+    if not p:
+        raise ValueError(f"未知产品 {prod}")
+    tier = int(tier or 0)
+    if not p.is_tiered:
+        tier = 0
+    elif not p.tier_of(tier):
+        raise ValueError(f"档位 {tier} 不在 {p.name}")
+
+    md_raw = (md_raw or "").strip()
+    md = int(md_raw) if md_raw else None
+    dev = (dev_raw or "").strip().replace("-", "").lower()
+
+    bind = None
+    if dev:
+        n = len(cfg.device_policy.components) * 2
+        if len(dev) != n:
+            raise ValueError(f"绑定串应为 {n} 位十六进制")
+        bind = bytes.fromhex(dev)[:4]
+        md = None      # 绑定码不再限台
+
+    # 载入密钥
+    sec = crypto.load_secret(cfg.secret_file)
+    if not sec:
+        raise ValueError(f"服务端缺少密钥文件：{cfg.secret_file}")
+
+    keyfile = ROOT / "_key.py"
+    tmp = False
+    if not keyfile.exists():
+        crypto.embed_key_module(sec, keyfile)
+        tmp = True
+        crypto.reset_cache()
+    try:
+        vals = [0] + [t.value for pr in cfg.products for t in pr.tiers]
+        codemod.init_tier_table(vals)
+        # ★ 2026-12-16 修正：始终写入产品号。旧代码把「不分档产品」的 product
+        #   置 0 → 生成 v1 老码 → 客户端把 v1 码归到第一个产品线；若它恰好不是
+        #   第一个产品，码就发错产品线了。
+        ic = codemod.make_code(cfg.code_prefix, tier, product=prod,
+                               device_bind=bind, max_devices=md)
+    finally:
+        if tmp:
+            keyfile.unlink(missing_ok=True)
+            crypto.reset_cache()
+    return ic, prod, tier, md, dev
+
+
+def _append_ledger(rec: dict):
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with open(LEDGER, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 # ============================================================
@@ -289,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if u.path == "/gen":
             return self._do_gen(form)
+        if u.path == "/reissue":
+            return self._do_reissue(form)
         if u.path == "/edit":
             return self._do_edit(form)
         if u.path == "/void":
@@ -315,11 +400,7 @@ class Handler(BaseHTTPRequestHandler):
                               f'</option>')
 
         md = cfg.device_policy.default_max_devices
-        md_opts = ""
-        for v, label in ((1, "1 台（默认·限单机）"), (2, "2 台"), (3, "3 台"),
-                         (5, "5 台"), (10, "10 台"), (None, "不限台数")):
-            sel = " selected" if (md == v) else ""
-            md_opts += f'<option value="{"" if v is None else v}"{sel}>{label}</option>'
+        md_opts = _md_options(md)
 
         show = ""
         if code_show:
@@ -372,71 +453,61 @@ upd();
     def _do_gen(self, form):
         cfg = _CFG
         try:
-            from guardian.core import code as codemod, crypto
-            prod = int(form.get("product") or 0)
-            tier = int(form.get("tier") or 0)
-            p = cfg.product_of(prod)
-            if not p:
-                raise ValueError(f"未知产品 {prod}")
-            if not p.is_tiered:
-                tier = 0
-            elif not p.tier_of(tier):
-                raise ValueError(f"档位 {tier} 不在 {p.name}")
-
-            md_raw = (form.get("max_devices") or "").strip()
-            md = int(md_raw) if md_raw else None
-            dev = (form.get("device") or "").strip().replace("-", "").lower()
-
-            bind = None
-            if dev:
-                n = len(cfg.device_policy.components) * 2
-                if len(dev) != n:
-                    raise ValueError(f"绑定串应为 {n} 位十六进制")
-                bind = bytes.fromhex(dev)[:4]
-                md = None      # 绑定码不再限台
-
-            # 载入密钥
-            sec = crypto.load_secret(cfg.secret_file)
-            if not sec:
-                raise ValueError(f"服务端缺少密钥文件：{cfg.secret_file}")
-
-            keyfile = ROOT / "_key.py"
-            tmp = False
-            if not keyfile.exists():
-                crypto.embed_key_module(sec, keyfile)
-                tmp = True
-                crypto.reset_cache()
-
-            vals = [0] + [t.value for pr in cfg.products for t in pr.tiers]
-            codemod.init_tier_table(vals)
-
-            ic = codemod.make_code(cfg.code_prefix, tier,
-                                   product=prod if tier or p.is_tiered else 0,
-                                   device_bind=bind, max_devices=md)
-            if tmp:
-                keyfile.unlink(missing_ok=True)
-                crypto.reset_cache()
-
-            LEDGER.parent.mkdir(parents=True, exist_ok=True)
-            with open(LEDGER, "a", encoding="utf-8") as f:
-                f.write(json.dumps({
-                    "code": ic.code, "product": prod, "tier": tier,
-                    "tier_label": cfg.label_of(prod, tier), "ver": ic.ver,
-                    "max_devices": md, "device": dev,
-                    "customer": (form.get("customer") or "").strip(),
-                    "contact": (form.get("contact") or "").strip(),
-                    "channel": (form.get("channel") or "").strip(),
-                    "price": (form.get("price") or "").strip(),
-                    "source": "web-admin",
-                    "issued": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }, ensure_ascii=False) + "\n")
-
+            ic, prod, tier, md, dev = _build_code(
+                cfg, form.get("product"), form.get("tier"),
+                form.get("max_devices"), form.get("device"))
+            _append_ledger({
+                "code": ic.code, "product": prod, "tier": tier,
+                "tier_label": cfg.label_of(prod, tier), "ver": ic.ver,
+                "max_devices": md, "device": dev,
+                "customer": (form.get("customer") or "").strip(),
+                "contact": (form.get("contact") or "").strip(),
+                "channel": (form.get("channel") or "").strip(),
+                "price": (form.get("price") or "").strip(),
+                "source": "web-admin",
+                "issued": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
             return self._redirect("/?code=" + ic.code.replace("-", "%2D"))
         except Exception as e:
             body = (f'<div class="card"><div class="err">生成失败：'
                     f'{html.escape(str(e))}</div>'
                     f'<a href="/">返回</a></div>')
             return self._send(200, _page("失败", body, _nav("/")))
+
+    def _do_reissue(self, form):
+        """换绑 / 改台数 / 重发：沿用客户信息生成新码，旧码标 superseded。"""
+        cfg = _CFG
+        old = (form.get("code") or "").strip()
+        try:
+            rows = [r for r in _merged() if r.get("code") == old]
+            if not rows:
+                raise ValueError("找不到原授权码")
+            r = rows[0]
+            if r.get("_superseded"):
+                raise ValueError("这个码已经换发过，请在新码上操作")
+            ic, prod, tier, md, dev = _build_code(
+                cfg, r.get("product"), r.get("tier"),
+                form.get("max_devices"), form.get("device"))
+            _append_ledger({
+                "code": ic.code, "product": prod, "tier": tier,
+                "tier_label": cfg.label_of(prod, tier), "ver": ic.ver,
+                "max_devices": md, "device": dev,
+                "customer": r.get("customer") or "",
+                "contact": r.get("contact") or "",
+                "channel": r.get("channel") or "",
+                "price": str(r.get("price") or ""),
+                "note": r.get("note") or "",
+                "source": "web-admin-reissue",
+                "reissued_from": old,
+                "issued": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            _add_event("superseded", old, replaced_by=ic.code)
+            return self._redirect("/?code=" + ic.code.replace("-", "%2D"))
+        except Exception as e:
+            body = (f'<div class="card"><div class="err">换发失败：'
+                    f'{html.escape(str(e))}</div>'
+                    f'<a href="/manage?code={html.escape(old)}">返回</a></div>')
+            return self._send(200, _page("失败", body, _nav("/customers")))
 
     # ---------- 页面：查客户 ----------
     def _page_customers(self, q):
@@ -455,6 +526,8 @@ upd();
             tags = []
             if r.get("_voided"):
                 tags.append('<span class="tag red">已作废</span>')
+            if r.get("_superseded"):
+                tags.append('<span class="tag">已换发</span>')
             if r.get("device"):
                 tags.append('<span class="tag green">绑定版</span>')
             md = r.get("max_devices")
@@ -561,27 +634,86 @@ upd();
             dev_card = ('<div class="card"><h3>实际激活设备</h3>'
                         '<p class="meta">尚未激活</p></div>')
 
-        status_card = (
-            '<div class="card"><h3>作废 / 恢复</h3>'
-            '<div class="err">🚫 此授权码已在台账标记为作废<br>'
-            '<span class="meta">注意：已经激活的软件仍然可以正常使用'
-            '（离线软件无法远程失效）</span></div>'
-            '<form method="post" action="/restore">'
-            f'<input type="hidden" name="code" value="{ec}">'
-            '<button style="background:#17703a">♻ 恢复此授权码</button>'
-            '</form></div>'
-            if r.get("_voided") else
-            '<div class="card"><h3>作废 / 恢复</h3>'
-            '<div class="ok">✅ 正常（未作废）</div>'
-            '<p class="meta">作废只在本台账标记状态，'
-            '<b>不会让客户的软件失效</b>（离线软件无法远程失效）。<br>'
-            '用于登记"已退款/已弃用"，方便日后查账。</p>'
-            '<form method="post" action="/void" '
-            'onsubmit="return confirm(\'确认作废？作废只是后台标记，'
-            '已激活的软件仍能用。\')">'
-            f'<input type="hidden" name="code" value="{ec}">'
-            '<button style="background:#b91c1c">🚫 作废此授权码</button>'
-            '</form></div>')
+        # ★ 2026-12-16 文案更正（与 v1.1.0 实现一致）：
+        #   作废不再是"仅台账标记"——联网客户端会拉名单并停止导出/下载。
+        if r.get("_voided"):
+            status_card = (
+                '<div class="card"><h3>作废 / 恢复</h3>'
+                '<div class="err">🚫 <b>此授权码已作废</b><br>'
+                '<span class="meta">联网客户端会在下次校验时停止导出/下载并弹窗告知'
+                '（默认每 5 分钟一次；点导出/下载前会即时校验；激活时直接拒绝）。<br>'
+                '不生效的情况：客户端低于 v1.1.0（无联网吊销）、超过 72 小时未成功联网、'
+                '或改 hosts 屏蔽了接口。</span></div>'
+                '<form method="post" action="/restore">'
+                f'<input type="hidden" name="code" value="{ec}">'
+                '<button style="background:#17703a">♻ 恢复此授权码</button>'
+                '</form></div>')
+        elif r.get("_superseded"):
+            status_card = (
+                '<div class="card"><h3>作废 / 恢复</h3>'
+                '<div class="warn">♻ <b>此授权码已换发新码（旧码已失效）</b><br>'
+                '<span class="meta">旧码会随作废名单一起下发，联网客户端会自动停用。</span></div>'
+                '<form method="post" action="/restore">'
+                f'<input type="hidden" name="code" value="{ec}">'
+                '<button style="background:#17703a">♻ 恢复旧码</button>'
+                '</form></div>')
+        else:
+            status_card = (
+                '<div class="card"><h3>作废 / 恢复</h3>'
+                '<div class="ok">✅ 正常（未作废）</div>'
+                '<p class="meta">作废后客户端下次校验即停止导出/下载并弹窗告知'
+                '（默认每 5 分钟一次；导出/下载前会即时校验；激活时直接拒绝）。<br>'
+                '拦不住：低于 v1.1.0 的旧客户端、长期离线（>72h 未验证本来就不能导出）、'
+                '改 hosts 屏蔽接口。</p>'
+                '<form method="post" action="/void" '
+                'onsubmit="return confirm(\'确认作废这个授权码？\\n\\n'
+                '联网客户端会自动拉取名单并停止导出/下载（默认 5 分钟内，'
+                '导出前即时校验）。\\n'
+                '注意：v1.1.0 以前旧版、长期离线、改过 hosts 的客户端拦不住。\\n\\n'
+                '确认作废？\')">'
+                f'<input type="hidden" name="code" value="{ec}">'
+                '<button style="background:#b91c1c">🚫 作废此授权码</button>'
+                '</form></div>')
+
+        # ---- 换绑 / 改台数 / 重发 ----
+        reissue_card = ""
+        if not r.get("_superseded"):
+            cur_md = r.get("max_devices")
+            reissue_card = (
+                '<div class="card"><h3>换绑 / 改台数 / 重发</h3>'
+                '<p class="meta">客户换电脑、加台数或改绑定设备时用：沿用客户信息生成新码，'
+                '旧码立即标记「已换发」并随作废名单失效。</p>'
+                '<form method="post" action="/reissue" '
+                'onsubmit="return confirm(\'确认换发新码？旧码将立即失效。\')">'
+                f'<input type="hidden" name="code" value="{ec}">'
+                '<label>允许台数（留空绑定串时生效）</label>'
+                f'<select name="max_devices">{_md_options(cur_md)}</select>'
+                '<label>绑定串（选填 → 死绑单机；留空 = 不绑定）</label>'
+                f'<input name="device" value="{html.escape(r.get("device") or "")}" '
+                'placeholder="如 163145d5">'
+                '<button>换发新码（旧码作废）</button></form></div>')
+
+        # ---- 拦截回执（作废是否真的拦到了）----
+        blks = _blocks_of(code)
+        if blks:
+            lines = "".join(
+                f'<div class="mono meta">└ {html.escape(str(b.get("device_hash") or ""))}　'
+                f'{html.escape(str(b.get("last_seen") or "")[:16])}　'
+                f'v{html.escape(str(b.get("version") or ""))}　'
+                f'已拦截 {b.get("seen_count", 1)} 次　{html.escape(str(b.get("reason") or ""))}</div>'
+                for b in blks)
+            blk_card = (
+                '<div class="card"><h3>拦截回执（来自客户端）</h3>'
+                '<div class="ok">✅ 客户端已实际拦下这个码</div>'
+                f'{lines}<p class="meta" style="margin-top:8px">'
+                '客户端命中作废并拒绝导出/下载时上报。没有回执不代表没生效，'
+                '也可能是客户端还没联网校验或版本低于 v1.1.0。</p></div>')
+        else:
+            blk_card = (
+                '<div class="card"><h3>拦截回执（来自客户端）</h3>'
+                '<p class="meta">暂无拦截回执。<br>'
+                '如果刚作废：客户端最长 5 分钟内生效（或重启/下次导出时即时校验）。<br>'
+                '如果长时间没有：确认客户版本 ≥ v1.1.0、能联网、没改 hosts。</p></div>')
 
         body = f"""<div class="card"><h3>客户 · {html.escape(r.get('customer') or '未填昵称')}</h3>
 <div class="ok" style="margin-bottom:12px">
@@ -603,7 +735,9 @@ upd();
 <button>保存客户信息</button></form></div>
 
 {dev_card}
+{reissue_card}
 {status_card}
+{blk_card}
 <div class="card"><a href="/customers">← 返回查客户</a></div>"""
         return self._send(200, _page("管理", body, _nav("/customers")))
 

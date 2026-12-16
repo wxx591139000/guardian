@@ -1,6 +1,6 @@
 # ARCHITECTURE — guardian 技术架构
 
-> 版本：v1.0.0 ｜ 2026-10-20
+> 版本：v1.1.0 ｜ 更新：2026-12-16（v1.0.0 建于 2026-10-20）
 
 ---
 
@@ -274,3 +274,47 @@ v4: tier + days + product + maxdev   ← 限台
 | 台账查询（100 条） | ~5ms | |
 
 **关键优化**：指纹采集必须在后台线程，否则 GUI 启动卡 2 秒。
+
+---
+
+## 六、联网作废（v1.1.0）
+
+### 数据流
+
+```
+后台 /void 或 /reissue → licenses.jsonl 追加 voided / superseded
+                                   │
+license_server  GET /api/revoked?codes=…   ← 从台账事件流即时计算（取每码最后状态）
+                                   │  Cache-Control: no-store
+客户端 Guard:
+  __init__（auto_start） → 后台线程每 interval_seconds(300) 拉一次
+  activate(code)         → 拉一次（含候选码）；命中则拒绝激活
+  check_action(pid, 'download' / 'export')
+        ├ 已标记作废 → 拒绝（并异步上报 /api/revoked_ack）
+        ├ last_ok_ts 超过 action_max_age_seconds(60) → 当场拉一次再判
+        └ 超过 offline_grace_hours(72) 未成功校验 → 拒绝导出（试用照常）
+  命中映射：code → product（本地 store 或 verify_code）
+        → _revoked_products{pid: reason} → info(pid)=None（档位真降）
+```
+
+### 关键设计（对应 sphdl 2026-12-13 作废机制审计 D1–D5）
+
+| 审计发现 | guardian v1.1.0 的做法 |
+|---|---|
+| D1 最长 30 分钟空窗 | 激活时 + 导出/下载前（60s 复用窗口）+ 5 分钟周期，三处校验 |
+| D2 命中后档位不降 | `Guard.info()` 对被作废产品线返回 None → `is_licensed()=False`、试用额度生效 |
+| D3 能力不回收 | guardian 无 caps 概念；产品线级失效（更细粒度能力按产品线拆） |
+| D4 全局连坐 | `_revoked_products: {product_id: reason}` 按产品线隔离 |
+| D5 离线永久绕过 | 72h 未成功校验 → 禁导出/允许试用；缓存 TTL 6h；接口地址只读配置不读环境变量 |
+| D8 平台文案相反 | 后台作废页 / 确认框 / 文档统一为真实行为 + 明确边界 |
+
+### 服务端接口
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/revoked[?codes=A,B]` | 返回作废名单 `{ok, revoked:[{code,reason}], count}`，`Cache-Control: no-store` |
+| `POST /api/revoked_ack` | 客户端命中并拦截后的回执（写 `blocks` 表，后台 /manage 可见） |
+| `GET /health` / `GET /summary` / `POST /api/report` | 原有健康检查 / 转卖线索 / 激活上报 |
+
+> 后台换绑/改台数走 `POST /reissue`：生成新码（沿用客户信息），旧码追加 `superseded` 事件 →
+> 自动进入作废名单，联网客户端会停用旧码。详见 `docs/DEPLOY.md` §4 端到端验证。

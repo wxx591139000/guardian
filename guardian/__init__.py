@@ -11,9 +11,9 @@
     g = Guard(CFG)
     ok, msg = g.activate("MYAPP-XXXX-...")
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
-from .config import Config, Product, Tier, DevicePolicy, UnlicensedPolicy
+from .config import Config, Product, Tier, DevicePolicy, RevocationPolicy, UnlicensedPolicy
 
-__all__ = ["Config", "Product", "Tier", "DevicePolicy",
+__all__ = ["Config", "Product", "Tier", "DevicePolicy", "RevocationPolicy",
            "UnlicensedPolicy", "__version__"]

@@ -8,8 +8,9 @@ WorkingDirectory=/opt/myapp
 Environment=GUARDIAN_LEDGER=/opt/myapp/data/licenses.jsonl
 Environment=GUARDIAN_DB=/opt/myapp/data/license.db
 ExecStart=/usr/bin/python3 -m guardian.server.admin_server \
-    --port 3011 --config myapp_config \
-    --ledger /opt/myapp/data/licenses.jsonl --db /opt/myapp/data/license.db
+    --port 3011 --bind 127.0.0.1 --config myapp_config \
+    --ledger /opt/myapp/data/licenses.jsonl --db /opt/myapp/data/license.db \
+    --token-file /opt/myapp/data/.admin_token
 Restart=always
 RestartSec=5
 MemoryMax=128M

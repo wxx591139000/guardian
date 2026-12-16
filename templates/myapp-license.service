@@ -1,12 +1,15 @@
 [Unit]
-Description=MyApp License Server
+Description=MyApp License Server (report + device count + revocation list)
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/myapp
 Environment=GUARDIAN_DB=/opt/myapp/data/license.db
-ExecStart=/usr/bin/python3 -m guardian.server.license_server --port 3010
+Environment=GUARDIAN_LEDGER=/opt/myapp/data/licenses.jsonl
+ExecStart=/usr/bin/python3 -m guardian.server.license_server \
+    --port 3010 --bind 127.0.0.1 \
+    --db /opt/myapp/data/license.db --ledger /opt/myapp/data/licenses.jsonl
 Restart=always
 RestartSec=5
 MemoryMax=128M

@@ -143,10 +143,49 @@ check("A5b 列表显示新名", "客户甲改名了" in body)
 
 st, body = req("/void", {"code": CODE1})
 check("A5c 作废成功", "已标记为作废" in body or "恢复此授权码" in body)
-check("A5d 作废说明清楚（不拦已激活）", "仍然可以正常使用" in body)
+check("A5d 作废说明与新行为一致（联网客户端会停用）",
+      "停止导出/下载" in body and "不会让客户的软件失效" not in body
+      and "已经激活的软件仍然可以正常使用" not in body)
 
 st, body = req("/restore", {"code": CODE1})
 check("A5e 恢复成功", "正常（未作废）" in body or "作废此授权码" in body)
+
+print()
+print("=" * 74)
+print("A5f 拦截回执 + 换绑/改台数/换发")
+print("=" * 74)
+LS.record_block(CODE1, "DEV-AAAA-1111", "1.1.0", "授权码已作废", db=db)
+st, body = req(f"/manage?code={urllib.parse.quote(CODE1)}")
+check("A5f1 ★管理页显示拦截回执", "拦截回执（来自客户端）" in body
+      and "已实际拦下" in body)
+
+# 换发：改台数为 3，旧码标 superseded
+before_codes = {json.loads(ln).get("code")
+                for ln in ledger.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and json.loads(ln).get("code")}
+st, body = req("/reissue", {"code": CODE1, "max_devices": "3", "device": ""})
+check("A5f2 换发生成新码页", "已生成" in body)
+after_rows = [json.loads(ln) for ln in
+              ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+re_rows = [r for r in after_rows if r.get("reissued_from") == CODE1]
+check("A5f3 台账记录 reissued_from", len(re_rows) == 1)
+NEWCODE = re_rows[0]["code"] if re_rows else ""
+check("A5f4 新码与原码不同", bool(NEWCODE) and NEWCODE != CODE1)
+check("A5f5 新码沿用客户名且台数改为 3",
+      re_rows and re_rows[0].get("customer") == "客户甲改名了"
+      and re_rows[0].get("max_devices") == 3)
+old_row = next((r for r in ADM._merged() if r.get("code") == CODE1), {})
+check("A5f6 旧码已标记换发", old_row.get("_superseded") is True
+      and old_row.get("_voided") is False)
+check("A5f7 作废名单包含旧码（superseded）、不含新码",
+      CODE1 in LS.revoked_from_ledger(ledger)
+      and NEWCODE not in LS.revoked_from_ledger(ledger))
+st, body = req(f"/manage?code={urllib.parse.quote(CODE1)}")
+check("A5f8 旧码管理页显示已换发", "已换发新码（旧码已失效）" in body)
+st, body = req("/reissue", {"code": CODE1, "max_devices": "3", "device": ""})
+check("A5f9 已换发的码不能再次换发", "换发失败" in body)
+st, body = req(f"/manage?code={urllib.parse.quote(NEWCODE)}")
+check("A5f10 新码管理页可打开", "客户甲改名了" in body and "换绑 / 改台数 / 重发" in body)
 
 print()
 print("=" * 74)

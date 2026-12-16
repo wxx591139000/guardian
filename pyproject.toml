@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "guardian"
-version = "1.0.0"
-description = "通用授权防护体系：授权码 + 设备绑定 + 台数限制 + 追溯"
+version = "1.1.0"
+description = "通用授权防护体系：授权码 + 设备绑定 + 台数限制 + 联网作废 + 追溯 + 发码后台"
 requires-python = ">=3.10"
 dependencies = []          # ★ 纯标准库，零依赖
 

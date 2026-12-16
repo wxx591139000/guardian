@@ -362,11 +362,25 @@ def cmd_ledger(args):
     return 0
 
 
+def cmd_new(args):
+    from guardian.tools import scaffold
+    return scaffold.create_project(args.dir, args.name, args.prefix,
+                                   args.slug, args.force)
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(prog="guardian.tools.issue",
                                  description="授权码发码工具")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new", help="为新项目生成接入骨架（配置+密钥+示例）")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--name", default="MyApp")
+    p.add_argument("--prefix", required=True)
+    p.add_argument("--slug", default="")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_new)
 
     p = sub.add_parser("init-key", help="生成密钥（只做一次）")
     p.add_argument("--secret", default=".myapp_secret")

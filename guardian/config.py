@@ -111,6 +111,45 @@ class DevicePolicy:
 
 
 @dataclass
+class RevocationPolicy:
+    """联网作废（吊销）校验策略。
+
+    ★ 仅当 `Config.report_endpoint` 非空（或显式设置 endpoint）时生效。
+      纯离线项目不用配它，行为与 v1.0.0 完全一致。
+
+    设计来自 sphdl 2026-12-13 作废机制审计（D1–D4）：
+      · 校验时机不能只靠定时器：激活时 + 导出/下载前 + 周期，三处都要
+      · 命中后必须真的降档（Guard.info() 对被作废产品线返回 None）
+      · 按产品线隔离：只封被作废码对应的那条，不连坐其它产品线
+      · 离线不能永久放行：超时未成功校验 → 禁止导出（试用不受影响）
+    """
+    endpoint: str = ""
+    """吊销名单接口。留空 = 由 report_endpoint 自动推导
+    （https://host/api/report → https://host/api/revoked）。"""
+
+    interval_seconds: int = 300
+    """后台周期校验间隔（秒），默认 300（5 分钟）。"""
+
+    action_max_age_seconds: int | None = 60
+    """导出/下载前允许复用多旧的校验结果（秒），默认 60。
+    超过就当场同步校验一次（超时 timeout_seconds）。0 = 每次动作都校验；
+    None = 动作前不校验（只靠后台周期）。"""
+
+    offline_grace_hours: int | None = 72
+    """超过多少小时没有**成功**校验过 → 离线过期：允许试用，禁止导出/下载。
+    None = 不启用（旧行为：一直放行）。"""
+
+    cache_ttl_seconds: int = 6 * 3600
+    """断网时最后一份成功名单的可用时长（秒），默认 6 小时。"""
+
+    timeout_seconds: float = 3.0
+    """同步校验超时（秒）。导出前校验用短超时，避免界面长时间卡住。"""
+
+    auto_start: bool = True
+    """Guard 构造时是否自动启动后台周期校验线程。测试/CLI 可设 False。"""
+
+
+@dataclass
 class UnlicensedPolicy:
     """未授权时允许做什么。
 
@@ -148,6 +187,7 @@ class Config:
     report_endpoint: str = ""         # 空 = 不启用上报
     report_enabled: bool = True
     admin_port: int = 3011
+    revocation: RevocationPolicy = field(default_factory=RevocationPolicy)
 
     # ---- 存储位置（默认跟程序放一起，便携布局）----
     home_dir: Optional[Path] = None   # None = 自动判定（exe 目录 / 源码目录）
@@ -207,3 +247,9 @@ class Config:
         if getattr(sys, "frozen", False):
             return Path(sys.executable).resolve().parent
         return Path(__file__).resolve().parent.parent
+
+    def revocation_enabled(self) -> bool:
+        """联网作废校验是否启用：有服务端（上报或吊销地址）且未被关闭。"""
+        if not self.report_enabled:
+            return False
+        return bool(self.report_endpoint or self.revocation.endpoint)

@@ -1,6 +1,6 @@
 # SPEC — guardian 通用授权防护体系
 
-> 版本：v1.0.0 ｜ 定稿：2026-10-20
+> 版本：v1.1.0 ｜ 定稿：2026-10-20 ｜ v1.1.0 增补：2026-12-16
 > 单一事实源：`guardian/__init__.py` 的 `__version__`
 
 ---
@@ -155,3 +155,21 @@ guardian 是 sphdl 防护能力的**通用化重写**，不是拷贝：
 - 去掉业务耦合
 - 修了 4 个开发中发现的缺陷
 - 补了 sphdl 没有的能力（三平台指纹、幂等档位表、配置校验）
+
+---
+
+## 附：v1.1.0 增补（2026-12-16）
+
+| 编号 | 需求 | 状态 |
+|---|---|---|
+| F-REV-1 | 联网作废名单：`GET /api/revoked[?codes=]` 从台账事件流计算，`Cache-Control: no-store` | ✅ |
+| F-REV-2 | 激活时校验：作废码拒绝激活 | ✅ |
+| F-REV-3 | 导出/下载前校验：`action_max_age_seconds` 内复用，超时同步拉取（短超时） | ✅ |
+| F-REV-4 | 后台周期校验：`interval_seconds`（默认 300s），Guard 构造自动启动 | ✅ |
+| F-REV-5 | 命中后按产品线隔离 + 档位真降（`info()` 返回 None） | ✅ |
+| F-REV-6 | 离线策略：缓存 TTL 6h；超 `offline_grace_hours` 72h 禁导出可试用 | ✅ |
+| F-REV-7 | 拦截回执：`POST /api/revoked_ack`，后台管理页可见 | ✅ |
+| F-ADM-8 | 换绑/改台数/重发 `/reissue`：沿用客户信息，旧码 `superseded` 自动失效 | ✅ |
+| F-SCF-1 | 新项目脚手架：`issue new` 生成配置 + 独立密钥 + 库拷贝 + 示例 | ✅ |
+| F-DEP-1 | 自部署文档 `docs/DEPLOY.md` + systemd 模板补全 `--ledger` | ✅ |
+| NFR-1 | 吊销接口地址不读环境变量（源码锁测试） | ✅ |

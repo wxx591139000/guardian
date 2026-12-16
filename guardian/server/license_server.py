@@ -1,9 +1,10 @@
-"""guardian.server.license_server —— 授权上报 / 台数统计服务。
+"""guardian.server.license_server —— 授权上报 / 台数统计 / 作废名单服务。
 
-职责（只有三件事，保持极简）：
+职责（只有四件事，保持极简）：
   ① 收客户端激活上报 → 记录「码 → 设备」关系
   ② 回答「这个码已用几台、是否超限」
   ③ 给作者侧提供转卖线索（一码多机 / 一机多码）
+  ④ 回答「哪些码已作废」→ GET /api/revoked（客户端导出前/周期校验用）
 
 设计要点（从 sphdl 实战）：
   · 存**哈希**不存明文：码和设备都做 SHA256 前 16 位
@@ -14,7 +15,8 @@
   · 只监听 127.0.0.1，通过 Cloudflare 隧道对外
 
 启动：
-    python -m guardian.server.license_server --port 3010 --db ./data/license.db
+    python -m guardian.server.license_server --port 3010 \
+        --db ./data/license.db --ledger ./data/licenses.jsonl
 """
 from __future__ import annotations
 
@@ -26,8 +28,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 DB_PATH = Path(os.environ.get("GUARDIAN_DB", "./data/license.db"))
+LEDGER_PATH = Path(os.environ.get("GUARDIAN_LEDGER", "./data/licenses.jsonl"))
 _LOCK = threading.Lock()
 
 
@@ -51,6 +55,19 @@ def db_init(path: Path | None = None):
         )
     """)
     c.execute("CREATE INDEX IF NOT EXISTS idx_dev ON reports(device_hash)")
+    # v1.1.0：被拦截回执（客户端命中作废并拦下时上报）
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS blocks (
+            code_hash   TEXT NOT NULL,
+            device_hash TEXT NOT NULL,
+            version     TEXT,
+            reason      TEXT,
+            first_seen  TEXT NOT NULL,
+            last_seen   TEXT NOT NULL,
+            seen_count  INTEGER DEFAULT 1,
+            PRIMARY KEY (code_hash, device_hash, reason)
+        )
+    """)
     c.commit()
     c.close()
 
@@ -178,6 +195,93 @@ def devices_of_code(code: str, db: Path | None = None) -> list:
 
 
 # ============================================================
+# 作废名单（来自发码台账的事件流）
+# ============================================================
+_VOID_REASONS = {
+    "voided": "授权码已作废",
+    "superseded": "授权码已换发（旧码失效）",
+}
+
+
+def revoked_from_ledger(ledger: Path | None = None) -> dict[str, str]:
+    """从台账事件流算出「当前仍有效作废」的码 → 原因。
+
+    规则与 admin_server._merged()/issue.status_of() 一致：
+    取每个码**最后一条**状态事件（voided / restored / superseded）。
+    """
+    p = Path(ledger) if ledger else LEDGER_PATH
+    if not p.exists():
+        return {}
+    status: dict[str, str] = {}
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return {}
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+        except Exception:
+            continue
+        ev = r.get("event")
+        code = r.get("code")
+        if code and ev in ("voided", "restored", "superseded"):
+            status[str(code)] = ev
+    return {code: _VOID_REASONS[st] for code, st in status.items()
+            if st in _VOID_REASONS}
+
+
+def record_block(code: str, device: str, version: str = "",
+                 reason: str = "", db: Path | None = None) -> dict:
+    """记录一次「客户端命中作废并拦截」的回执。失败不抛。"""
+    ch, dh = h16(code), h16(device)
+    ts = _now()
+    p = Path(db) if db else DB_PATH
+    try:
+        with _LOCK:
+            c = sqlite3.connect(p, timeout=10)
+            try:
+                row = c.execute(
+                    "SELECT seen_count FROM blocks WHERE code_hash=? "
+                    "AND device_hash=? AND reason=?", (ch, dh, reason)).fetchone()
+                if row:
+                    c.execute("UPDATE blocks SET last_seen=?, seen_count=seen_count+1, "
+                              "version=? WHERE code_hash=? AND device_hash=? AND reason=?",
+                              (ts, version, ch, dh, reason))
+                else:
+                    c.execute(
+                        "INSERT INTO blocks (code_hash, device_hash, version, reason, "
+                        "first_seen, last_seen, seen_count) VALUES (?,?,?,?,?,?,1)",
+                        (ch, dh, version, reason, ts, ts))
+                c.commit()
+            finally:
+                c.close()
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def blocks_of_code(code: str, db: Path | None = None) -> list:
+    """查某码的拦截回执（后台管理页用）。"""
+    p = Path(db) if db else DB_PATH
+    if not p.exists():
+        return []
+    try:
+        c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+        rows = list(c.execute(
+            "SELECT device_hash, version, reason, first_seen, last_seen, seen_count "
+            "FROM blocks WHERE code_hash=? ORDER BY last_seen DESC", (h16(code),)))
+        c.close()
+        return [{"device_hash": r[0], "version": r[1], "reason": r[2],
+                 "first_seen": r[3], "last_seen": r[4], "seen_count": r[5]}
+                for r in rows]
+    except Exception:
+        return []
+
+
+# ============================================================
 # HTTP 服务
 # ============================================================
 class Handler(BaseHTTPRequestHandler):
@@ -187,23 +291,58 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"),
                                         fmt % args))
 
-    def _send(self, code: int, body: str, ctype="application/json"):
+    def _send(self, code: int, body: str, ctype="application/json", headers=None):
         raw = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self):
-        if self.path.startswith("/health"):
+        u = urlparse(self.path)
+        if u.path.startswith("/health"):
             return self._send(200, json.dumps({"ok": True}))
-        if self.path.startswith("/summary"):
+        if u.path.startswith("/summary"):
             return self._send(200, json.dumps(report_summary(), ensure_ascii=False))
+        if u.path == "/api/revoked":
+            # ★ 作废名单：?codes=A,B 时只返回被问到的码（减少信息暴露）
+            #   必须 no-store：作废后不能让 CDN/浏览器缓存旧答案
+            full = revoked_from_ledger()
+            q = parse_qs(u.query)
+            asked = q.get("codes", [""])[0]
+            if asked:
+                wanted = [c.strip() for c in asked.split(",") if c.strip()]
+                items = [{"code": c, "reason": full[c]}
+                         for c in wanted if c in full]
+            else:
+                items = [{"code": c, "reason": r} for c, r in full.items()]
+            payload = {"ok": True, "revoked": items, "count": len(items)}
+            return self._send(200, json.dumps(payload, ensure_ascii=False),
+                              headers={"Cache-Control": "no-store"})
         return self._send(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
-        if not self.path.startswith("/api/report"):
+        u = urlparse(self.path)
+        if u.path.startswith("/api/revoked_ack"):
+            # ★ 客户端命中作废并拦截的回执（失败不影响客户端）
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                data = json.loads(self.rfile.read(n).decode("utf-8"))
+            except Exception:
+                return self._send(400, json.dumps({"error": "bad json"}))
+            code = str(data.get("code") or "")[:256]
+            device = str(data.get("device") or "")[:256]
+            version = str(data.get("version") or "")[:32]
+            reason = str(data.get("reason") or "")[:120]
+            if not code:
+                return self._send(400, json.dumps({"error": "code required"}))
+            return self._send(200, json.dumps(
+                record_block(code, device, version, reason), ensure_ascii=False))
+
+        if not u.path.startswith("/api/report"):
             return self._send(404, json.dumps({"error": "not found"}))
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -231,9 +370,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"ok": False, "error": str(e)}))
 
 
-def serve(port: int = 3010, bind: str = "127.0.0.1", db: Path | None = None):
+def serve(port: int = 3010, bind: str = "127.0.0.1", db: Path | None = None,
+          ledger: Path | None = None):
     if db:
         globals()["DB_PATH"] = Path(db)
+    if ledger:
+        globals()["LEDGER_PATH"] = Path(ledger)
     db_init(globals()["DB_PATH"])
     srv = ThreadingHTTPServer((bind, port), Handler)
     sys.stderr.write(f"guardian license server on http://{bind}:{port}\n")
@@ -246,5 +388,7 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=3010)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--db", default=os.environ.get("GUARDIAN_DB", "./data/license.db"))
+    ap.add_argument("--ledger",
+                    default=os.environ.get("GUARDIAN_LEDGER", "./data/licenses.jsonl"))
     a = ap.parse_args()
-    serve(a.port, a.bind, Path(a.db))
+    serve(a.port, a.bind, Path(a.db), Path(a.ledger))

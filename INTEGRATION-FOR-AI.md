@@ -36,11 +36,16 @@
   授权码       HMAC 签名，伪造不了
   设备绑定     4 项取 2 容错（换硬盘/重装系统不失效）
   台数限制     服务端统计，第 N+1 台拒绝
-  追溯         水印 + 激活上报 + 发码台账
-  发码后台     手机浏览器可用
+  联网作废     作废名单下发：激活时拒绝、导出门禁即时校验、5 分钟周期校验（v1.1.0）
+  追溯         水印 + 激活上报 + 发码台账 + 拦截回执
+  发码后台     手机浏览器可用（发码/查客户/作废/换绑加台数/转卖追踪）
 ```
 
 **它不含任何业务逻辑** —— 档位、产品线、试用策略全部由配置文件定义。
+
+> ⚡ **最快接入方式**：`python -m guardian.tools.issue new --dir <项目目录> --name "项目名" --prefix XXXX`
+> 会生成 `<项目>_config.py` + 独立密钥 + `guardian/` 库拷贝 + `example_guard.py` + `.gitignore`，
+> 然后改配置即可（见 §3 步骤 2）。其余步骤用于理解/排障。
 
 ---
 
@@ -80,7 +85,11 @@
 ### 步骤 1：拷贝代码
 
 ```bash
-# 方式 A：拷目录（推荐，最简单）
+# ⚡ 推荐：自动生成项目骨架（库 + 配置 + 密钥 + 示例）
+python -m guardian.tools.issue new --dir <你的项目> --name "你的应用名" --prefix XXXX
+# 之后直接改 <项目>_config.py，跳到「步骤 3 验证密钥」之后
+
+# 方式 A：手工拷目录（最简单）
 cp -r ~/guardian/guardian/ <你的项目>/
 
 # 方式 B：pip 安装
@@ -101,7 +110,7 @@ python -c "from guardian import Config, Product, Tier; print('ok')"
 
 ```python
 from guardian.config import (
-    Config, Product, Tier, DevicePolicy, UnlicensedPolicy
+    Config, Product, Tier, DevicePolicy, RevocationPolicy, UnlicensedPolicy
 )
 
 CFG = Config(
@@ -129,6 +138,8 @@ CFG = Config(
 
     # ---------- 服务端（无 VPS 就留空）----------
     report_endpoint="",            # 有 VPS 时填 https://license.xxx.com/api/report
+    # 填了 report_endpoint 后联网作废自动生效（吊销接口自动推导为 /api/revoked）：
+    revocation=RevocationPolicy(), # 默认：周期 300s / 导出前 60s 内复用 / 离线宽限 72h
 )
 ```
 
@@ -226,6 +237,9 @@ class YourApp:
 | `.device_info()` | 本机设备码/绑定串（**非阻塞**，可能 ready=False） | dict |
 | `.device_info(wait=5)` | ★ **授权弹窗必须用这个**（等指纹就绪） | dict |
 | `.deactivate(pid=None)` | 清除授权 | bool |
+| `.check_revocations()` | 立即拉一次作废名单（启用服务端时有效） | `{product_id: reason}` |
+| `.is_revoked(pid)` / `.revoked_reason(pid)` | 该产品线是否因作废被停用 | bool / str |
+| `.stop_revoke_watch()` | 退出前停掉后台周期校验线程 | None |
 | `.startup_warning` | 配置异常提示（非空→必须显示） | str |
 
 #### 四个必做
@@ -371,6 +385,15 @@ print(LS.record('码A','设备2','1.0','1.1.1.2',max_devices=1,db='/tmp/t.db')) 
 
 □ 10.（有服务端时）公网健康检查 200
       curl -s https://license.xxx.com/health
+
+□ 11.（有服务端时）作废名单接口可访问
+      curl -s https://license.xxx.com/api/revoked   # 应 {"ok": true, "revoked": [...], ...}
+
+□ 12.（有服务端时）作废链路端到端：后台作废一枚测试码 → 客户端 check_action 被拒
+      （且后台 /manage 出现「拦截回执」）
+
+□ 13. 没有服务端时作废不生效（行为同 v1.0.0）
+      —— 确认 report_endpoint 为空时 Guard 不会因「从未联网校验」拒绝导出
 ```
 
 ---
@@ -388,7 +411,9 @@ print(LS.record('码A','设备2','1.0','1.1.1.2',max_devices=1,db='/tmp/t.db')) 
 | ❌ 改已发出的档位 `value` | 老客户码降级/失效 | value 永不改，只改 `name` |
 | ❌ 服务端/客户端密钥不同 | 服务端发的码客户端不认 | 核对 `secret_fingerprint` |
 | ❌ 不测断网场景 | 客户网络差时激活失败 | 明确配 `offline_grace_days` |
-| ❌ 上报失败时阻断用户 | 差评 | 上报必须静默（guardian 已内置） |
+| ❌ 上报/回执失败时阻断用户 | 差评 | 上报/回执必须静默（guardian 已内置） |
+| ❌ 服务端没给 `license_server` 传 `--ledger`（或 admin 与 license 用了两份 ledger） | 后台作废了但客户端拉不到，作废等于没做 | 两个服务指向**同一份** `licenses.jsonl`（见 `docs/DEPLOY.md`） |
+| ❌ 用 `report_endpoint` 填的域名下 `/api/revoked` 被 CDN 缓存 | 作废后迟迟不生效 | 确认响应头 `Cache-Control: no-store`，WAF 不拦 `guardian-client/*` |
 
 ---
 
@@ -421,9 +446,11 @@ print(LS.record('码A','设备2','1.0','1.1.1.2',max_devices=1,db='/tmp/t.db')) 
 
 | 想了解 | 看这里 |
 |---|---|
+| 部署服务端到自己的服务器 | `docs/DEPLOY.md` |
+| 联网作废的机制与边界 | `README.md`「联网作废的边界」+ `docs/DEPLOY.md` §4 |
 | 完整能力清单 | `docs/SPEC.md` |
 | 架构与设计理由 | `docs/ARCHITECTURE.md` |
-| 已知的坑（19 条） | `docs/PITFALLS.md` |
+| 已知的坑（27 条） | `docs/PITFALLS.md` |
 | 测试怎么写 | `docs/TEST_PLAN.md` |
 | 人类向的接入指南 | `README.md` |
 | 项目状态与缺陷修复史 | `STATUS.md` |

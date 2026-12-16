@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Callable, Optional
 from ..config import Config
 from ..core import code as codemod
 from ..core import crypto, device
+from . import revocation as revmod
 from .store import Store
 
 
@@ -57,11 +59,133 @@ class Guard:
         # 供 GUI 读取的启动提示（非空 → 必须弹窗）
         self.startup_warning = self.store.load_error
 
+        # ★ 联网作废（吊销）状态（v1.1.0）：按产品线记录 {product_id: reason}
+        self._rev = revmod.RevocationChecker(cfg, self._log)
+        self._rev_lock = threading.RLock()
+        self._revoked_products: dict[int, str] = {}
+        self._block_acked: set[tuple[str, str]] = set()
+        if self._rev.enabled and cfg.revocation.auto_start:
+            self._rev.start(self.check_revocations)
+
+    # ============================================================
+    # 联网作废（吊销）
+    # ============================================================
+    def revoked_reason(self, product: int) -> str:
+        """某产品线当前是否因作废被禁用；返回原因（空串 = 未作废）。"""
+        with self._rev_lock:
+            return self._revoked_products.get(int(product), "")
+
+    def is_revoked(self, product: int) -> bool:
+        return bool(self.revoked_reason(product))
+
+    def check_revocations(self) -> dict:
+        """立即拉取一次作废名单并更新状态。返回 {product_id: reason}。
+
+        只在配置了服务端（report_endpoint 或 revocation.endpoint）时有效；
+        没有服务端时直接返回 {}，行为与离线版完全一致。
+        """
+        if not self._rev.enabled:
+            return {}
+        codes = [c for c in self.store.all_codes().values() if c]
+        hit, src, _ts = self._rev.refresh(codes)
+        self._apply_hits(hit)
+        return dict(self._revoked_products)
+
+    def _apply_hits(self, hit: dict):
+        stored = {c: int(p) for p, c in self.store.all_codes().items() if c}
+        new_map: dict[int, str] = {}
+        unknown = False
+        for code, reason in hit.items():
+            pid = stored.get(code)
+            if pid is None:
+                # 可能是另一个产品线的码：尝试本地解析出产品号
+                info = codemod.verify_code(self.cfg.code_prefix, code)
+                if info:
+                    pid = int(info.product or 0)
+                    if not pid and self.cfg.products:
+                        pid = int(self.cfg.products[0].id)
+            if pid:
+                new_map.setdefault(int(pid), reason)
+            else:
+                unknown = True
+        if unknown:
+            # ★ fail-safe：证明作废但解析不出产品 → 全封（宁可多封也不错放）
+            for p in self.cfg.products:
+                new_map.setdefault(int(p.id), revmod._REASON_VOIDED)
+
+        with self._rev_lock:
+            old = self._revoked_products
+            self._revoked_products = new_map
+
+        for pid, reason in new_map.items():
+            if pid not in old:
+                p = self.cfg.product_of(pid)
+                self._log("error",
+                          f"🚫 授权码已作废：{p.name if p else pid}（{reason}）")
+        for pid in old:
+            if pid not in new_map:
+                p = self.cfg.product_of(pid)
+                self._log("ok", f"✅ 授权已恢复正常：{p.name if p else pid}")
+
+    def _check_code_not_revoked(self, code: str) -> tuple[bool, str]:
+        """激活时校验单个码是否作废。返回 (通过?, 作废原因)。"""
+        if not self._rev.enabled:
+            return True, ""
+        stored = set(self.store.all_codes().values())
+        codes = list(stored)
+        if code and code not in codes:
+            codes.append(code)
+        hit, _src, _ts = self._rev.refresh(codes)
+        # 只把「本机已有的码」的命中写进产品线状态；候选码单独判断，
+        # 避免"拿一张作废码去激活"时把本机已授权的同产品线也连坐封掉。
+        self._apply_hits({c: r for c, r in hit.items() if c in stored})
+        if code in hit:
+            return False, hit[code]
+        return True, ""
+
+    def _report_block_once(self, code: str, reason: str):
+        """命中作废并拦下时，异步上报回执（每码每原因只报一次，失败静默）。"""
+        if not code or not self._rev.enabled:
+            return
+        key = (code, reason)
+        with self._rev_lock:
+            if key in self._block_acked:
+                return
+            self._block_acked.add(key)
+
+        def _job():
+            dev = ""
+            try:
+                di = self.device_info(wait=0)
+                dev = di.get("display", "") if isinstance(di, dict) else ""
+            except Exception:
+                pass
+            self._rev.report_block(code, reason, dev, self._app_version())
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
+
+    def start_revoke_watch(self):
+        """启动后台周期作废校验（构造时若 auto_start 已自动启动）。"""
+        if self._rev.enabled:
+            self._rev.start(self.check_revocations)
+
+    def stop_revoke_watch(self):
+        self._rev.stop()
+
     # ============================================================
     # 授权状态
     # ============================================================
     def info(self, product: int) -> Optional[codemod.CodeInfo]:
-        """取某产品线的授权信息（无授权/无效/过期 → None）。"""
+        """取某产品线的授权信息（无授权/无效/过期/已作废 → None）。
+
+        ★ v1.1.0：产品线被作废 → 返回 None（"档位真降"）。
+          未授权策略随之生效，不会出现"已作废但还显示 2000 条"的矛盾状态。
+        """
+        if self.revoked_reason(product):
+            return None
         code = self.store.code_of(product)
         if not code:
             return None
@@ -104,6 +228,8 @@ class Guard:
         return any(self.is_licensed(p.id) for p in self.cfg.products)
 
     def label(self, product: int) -> str:
+        if self.revoked_reason(product):
+            return "未授权（已作废）"
         i = self.info(product)
         if not i:
             return "未授权"
@@ -148,6 +274,15 @@ class Guard:
         if prod.is_tiered and not prod.tier_of(info.tier):
             return False, (f"档位 {info.tier} 不在 {prod.name} 的档位列表里，"
                            "可能是旧版码或伪造")
+
+        # ---- 作废校验（联网；只在能证明作废时拒绝）----
+        if self._rev.enabled:
+            ok_rev, why = self._check_code_not_revoked(info.code)
+            if not ok_rev:
+                self._log("error",
+                          f"🚫 授权码已作废，拒绝激活：{info.code[:18]}…（{why}）")
+                self._report_block_once(info.code, why)
+                return False, f"这个授权码已被作废（{why}），无法激活。\n如有疑问请联系发布方。"
 
         # ---- 设备绑定 ----
         if info.device_bound:
@@ -239,7 +374,36 @@ class Guard:
         """检查某个受保护动作是否被允许。
 
         action: "download" / "export" / "use"
+
+        ★ v1.1.0：启用服务端时，导出/下载前会校验作废名单：
+          ① 已知作废 → 直接拒绝
+          ② 校验结果太旧 → 当场同步拉一次（短超时）
+          ③ 超过 offline_grace_hours 未成功校验 → 拒绝导出（允许试用）
+          注意：只有 "download"/"export" 受离线宽限约束；"use"（试用）不受影响。
         """
+        pid = int(product)
+        if self._rev.enabled and action in ("download", "export"):
+            verb = "下载" if action == "download" else "导出"
+            reason = self.revoked_reason(pid)
+            if reason:
+                self._report_block_once(self.store.code_of(pid), reason)
+                return False, (f"授权码已被作废（{reason}），无法继续{verb}。\n"
+                               "如有疑问请联系发布方。")
+            if self._rev.needs_action_check():
+                try:
+                    self.check_revocations()
+                except Exception:
+                    pass
+                reason = self.revoked_reason(pid)
+                if reason:
+                    self._report_block_once(self.store.code_of(pid), reason)
+                    return False, (f"授权码已被作废（{reason}），无法继续{verb}。\n"
+                                   "如有疑问请联系发布方。")
+            if self._rev.offline_expired():
+                grace = self.cfg.revocation.offline_grace_hours
+                return False, ("需要联网验证授权后才能"
+                               f"{verb}：已超过 {grace} 小时未成功连接授权服务器。\n"
+                               "请检查网络后重试（试用/预览不受影响）。")
         info = self.info(product)
         if info:
             return True, ""
